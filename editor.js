@@ -10,7 +10,14 @@
   // ---------- Utils ----------
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
-  const debounce = (fn, ms = 300) => { let t; return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); }; };
+  const debounce = (fn, ms = 300) => {
+    let t;
+    const d = (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+    d.cancel = () => { clearTimeout(t); t = null; };
+    return d;
+  };
+  const modeFromName = (name) => String(name).endsWith('.md') ? 'md' : String(name).endsWith('.css') ? 'css' : String(name).endsWith('.js') ? 'js' : 'html';
+  const escapeCSS = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1');
   const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
   const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -66,9 +73,32 @@
         this.activeId = this.list[0].id;
       }
     },
-    save() { return storage.set(STORE_TABS, this.list) && storage.set(STORE_ACTIVE, this.activeId); },
+    _dirty: false,
+    _saveFailed: false,
+    save() {
+      if (this.saveDebounced) this.saveDebounced.cancel();
+      const ok = storage.set(STORE_TABS, this.list) && storage.set(STORE_ACTIVE, this.activeId);
+      if (ok) { this._dirty = false; this._saveFailed = false; }
+      return ok;
+    },
+    exportBackup() {
+      const p = (n) => String(n).padStart(2, '0');
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+      const blob = new Blob([JSON.stringify({ exportedAt: d.toISOString(), activeId: this.activeId, tabs: this.list }, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = `heu-backup-${stamp}.json`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
     // 切換前先把編輯器內容寫回目前分頁：change 有 300ms debounce，不 flush 會丟掉最後幾個字
-    flush() { if (App.editor && this.active) this.active.content = App.editor.getValue(); },
+    flush() {
+      if (App.editor && this.active) {
+        const v = App.editor.getValue();
+        if (v !== this.active.content) { this.active.content = v; this._dirty = true; }
+      }
+      if (this._dirty) this.save();
+    },
     get active() { return this.list.find(t => t.id === this.activeId); },
     setActive(id) {
       if (this.list.some(t => t.id === id)) {
@@ -81,7 +111,16 @@
       }
     },
     add(name = 'untitled.html', mode = 'html', content = '') { this.flush(); const t = { id: uid(), name, mode, content }; this.list.push(t); this.activeId = t.id; this.save(); App.renderTabs(); App.syncMdToggle(); App.editor.load(content, mode); },
-    rename(id, name) { const t = this.list.find(x => x.id === id); if (t) { t.name = name; this.save(); App.renderTabs(); } },
+    rename(id, name) {
+      const t = this.list.find(x => x.id === id);
+      if (!t || !name || name === t.name) return;
+      const oldMode = t.mode;
+      t.name = name; t.mode = modeFromName(name);
+      this.save(); App.renderTabs();
+      if (t.id === this.activeId && t.mode !== oldMode) {
+        App.syncMdToggle(); App.editor.setMode(t.mode); App.updatePreview(); App.updateOutline();
+      }
+    },
     remove(id) {
       const i = this.list.findIndex(x => x.id === id);
       if (i < 0) return;
@@ -106,8 +145,14 @@
         App.editor.load(this.list[0].content, this.list[0].mode);
       }
     },
-    updateActiveContent(newText) { if (!this.active) return true; this.active.content = newText; return this.save(); }
+    updateActiveContent(newText) {
+      if (!this.active) return true;
+      this.active.content = newText;
+      this._dirty = true;
+      this.saveDebounced();
+    }
   };
+  Tabs.saveDebounced = debounce(() => { if (Tabs._dirty) App.showSaved(Tabs.save()); }, 1500);
 
   // ---------- Editor Adapters ----------
   class CodeMirrorAdapter {
@@ -120,8 +165,15 @@
       });
       this.cm.setValue(text || '');
       this.cm.clearHistory();
-      this.cm.on('change', debounce(() => App.onEditorChange(this.getValue()), 300));
+      this._onChange = debounce(() => App.onEditorChange(this.getValue()), 300);
+      this.cm.on('change', this._onChange);
       return this;
+    }
+    dispose() {
+      this._disposed = true;
+      if (this._onChange) this._onChange.cancel();
+      clearTimeout(this._highlightTimer); clearTimeout(this._refreshTimer);
+      if (this.cm) { this.cm.off('change', this._onChange); this.cm.toTextArea(); this.cm = null; }
     }
     _modeOf(mode) { return mode === 'md' ? 'markdown' : (mode === 'css' ? 'css' : (mode === 'js' ? 'javascript' : 'htmlmixed')); }
     getValue() { return this.cm.getValue(); }
@@ -129,7 +181,11 @@
     // 換分頁用：清空 undo，避免 Ctrl+Z 把上一個分頁的內容倒進來
     load(text, mode) { this.setValue(text, mode); this.cm.clearHistory(); }
     setMode(mode) { this.cm.setOption('mode', this._modeOf(mode)); }
-    refresh() { setTimeout(() => this.cm && this.cm.refresh(), 50); }
+    refresh() {
+      if (this._disposed || !this.cm) return;
+      clearTimeout(this._refreshTimer);
+      this._refreshTimer = setTimeout(() => this.cm && this.cm.refresh(), 50);
+    }
     find(regex) { const c = this.cm.getSearchCursor(regex); return c.findNext() ? c : null; }
     jumpTo(line) {
       this.cm.setCursor(line, 0);
@@ -138,6 +194,7 @@
       this._highlightPairLines(line);
     }
     _highlightPairLines(startLine) {
+      if (this._disposed || !this.cm) return;
       const doc = this.cm.getDoc();
       let braceCount = 0;
       const first = doc.getLine(startLine) || '';
@@ -152,7 +209,9 @@
       const cls = 'cursor-line-highlight';
       this.cm.addLineClass(startLine, 'background', cls);
       if (endLine !== startLine) this.cm.addLineClass(endLine, 'background', cls);
-      setTimeout(() => {
+      clearTimeout(this._highlightTimer);
+      this._highlightTimer = setTimeout(() => {
+        if (this._disposed || !this.cm) return;
         this.cm.removeLineClass(startLine, 'background', cls);
         if (endLine !== startLine) this.cm.removeLineClass(endLine, 'background', cls);
       }, 1500);
@@ -169,8 +228,20 @@
       this.editor = monaco.editor.create($('#monaco'), {
         value: text || '', language: lang, theme: this._themeOf(theme), minimap: { enabled: false }, automaticLayout: true
       });
-      this.disposer = this.editor.onDidChangeModelContent(debounce(() => App.onEditorChange(this.getValue()), 300));
+      this._onChange = debounce(() => App.onEditorChange(this.getValue()), 300);
+      this.disposer = this.editor.onDidChangeModelContent(this._onChange);
       return this;
+    }
+    dispose() {
+      this._disposed = true;
+      if (this._onChange) this._onChange.cancel();
+      clearTimeout(this._highlightTimer);
+      if (this.disposer) { this.disposer.dispose(); this.disposer = null; }
+      if (this.editor) {
+        const m = this.editor.getModel();
+        this.editor.dispose(); this.editor = null;
+        if (m && !m.isDisposed()) m.dispose();
+      }
     }
     async _ensureMonaco() {
       if (window.monaco) return;
@@ -218,6 +289,7 @@
       this._highlightPairLines(line);
     }
     _highlightPairLines(startLine) {
+      if (this._disposed || !this.editor) return;
       const model = this.editor.getModel();
       const total = model.getLineCount();
       let braceCount = 0;
@@ -235,7 +307,11 @@
       decs.push({ range: new monaco.Range(startLine + 1, 1, startLine + 1, 1), options: { isWholeLine: true, className: 'cursor-line-highlight' } });
       if (endLine !== startLine) decs.push({ range: new monaco.Range(endLine + 1, 1, endLine + 1, 1), options: { isWholeLine: true, className: 'cursor-line-highlight' } });
       this._highlightDecs = this.editor.deltaDecorations(oldDecs, decs);
-      setTimeout(() => { this._highlightDecs = this.editor.deltaDecorations(this._highlightDecs, []); }, 1500);
+      clearTimeout(this._highlightTimer);
+      this._highlightTimer = setTimeout(() => {
+        if (this._disposed || !this.editor) return;
+        this._highlightDecs = this.editor.deltaDecorations(this._highlightDecs, []);
+      }, 1500);
     }
     setTheme(theme) { monaco.editor.setTheme(this._themeOf(theme)); }
   }
@@ -246,7 +322,9 @@
     update(content, isMd) {
       let html = content;
       if (isMd) {
-        html = `<style>body{font-family:sans-serif;padding:20px;line-height:1.6}img{max-width:100%}</style>` + marked.parse(content || '');
+        const rawMd = marked.parse(content || '');
+        const safeMd = window.DOMPurify ? DOMPurify.sanitize(rawMd) : rawMd;
+        html = `<style>body{font-family:sans-serif;padding:20px;line-height:1.6}img{max-width:100%}</style>` + safeMd;
       } else {
         const syncScript = `<script>
 (function(){
@@ -277,7 +355,9 @@
     if (e.data && e.data.type === 'highlight') {
       document.querySelectorAll('[data-highlight]').forEach(function(el){ el.style.background=''; delete el.dataset.highlight; });
       var sel = e.data.selector;
-      if (sel) { var el = document.querySelector(sel); if (el) { el.style.background='yellow'; el.dataset.highlight='true'; } }
+      if (typeof sel === 'string' && sel.length > 0 && sel.length <= 512) {
+        try { var el = document.querySelector(sel); if (el) { el.style.background='yellow'; el.dataset.highlight='true'; } } catch (err) {}
+      }
     }
   });
 })();
@@ -307,7 +387,7 @@
       const reH = /<(h[1-6])([^>]*)>(.*?)<\/\1>/i;
       const reId = /id=["']([^"']+)["']/i;
       const reClass = /class=["']([^"']+)["']/i;
-      const reFunc = /(?:function\s+([\w$]+)|([\w$]+)\s*=\s*(?:function|\([\s\S]*?\)\s*=>))/;
+      const reFunc = /(?:(?:async\s+)?function\s+([\w$]+)|([\w$]+)\s*=\s*(?:async\s+)?(?:function\b|\([^()\n]*\)\s*=>|[\w$]+\s*=>))/;
       const frag = document.createDocumentFragment();
       let has = false;
       for (let i = 0; i < lines.length; i++) {
@@ -335,8 +415,11 @@
           const idMatch = ltext.match(/id=["']([^"']+)["']/);
           const classMatch = ltext.match(/class=["']([^"']+)["']/);
           let selector = '';
-          if (idMatch) selector = '#' + idMatch[1];
-          else if (classMatch) selector = '.' + classMatch[1].split(' ')[0];
+          if (idMatch) selector = '#' + escapeCSS(idMatch[1]);
+          else if (classMatch) {
+            const firstClass = classMatch[1].trim().split(/\s+/)[0];
+            if (firstClass) selector = '.' + escapeCSS(firstClass);
+          }
           if (selector) {
             const pv = $('#preview');
             if (pv && pv.contentWindow) pv.contentWindow.postMessage({ type: 'highlight', selector }, '*');
@@ -455,9 +538,20 @@
       if (!m) return null;
       const start = m.index + m[1].length + m[2].length;
       // 平衡括號掃描：支援巢狀規則（@media / @supports），並避免 $ 替換模式問題
+      const n = targetText.length;
       let depth = 0, i = m.index + m[0].length - 1;
-      for (; i < targetText.length; i++) {
+      for (; i < n; i++) {
         const c = targetText[i];
+        // 跳過字串與註解，避免 content: "}" 或 /* } */ 干擾括號計數
+        if (c === '"' || c === "'") {
+          for (i++; i < n && targetText[i] !== c; i++) { if (targetText[i] === '\\') i++; }
+          continue;
+        }
+        if (c === '/' && targetText[i + 1] === '*') {
+          const e = targetText.indexOf('*/', i + 2);
+          if (e < 0) return null;
+          i = e + 1; continue;
+        }
         if (c === '{') depth++;
         else if (c === '}') { depth--; if (depth === 0) break; }
       }
@@ -565,6 +659,7 @@
 
     async mountEditor(text, mode) {
       const host = $('#editor-host');
+      if (this.editor && this.editor.dispose) { this.editor.dispose(); this.editor = null; }
       try {
         if (this.engine === 'monaco') {
           try {
@@ -612,16 +707,14 @@
     syncMdToggle() { $('#md-toggle').checked = (Tabs.active && Tabs.active.mode === 'md'); },
 
     onEditorChange(text) {
-      this.showSaved(Tabs.updateActiveContent(text));
-      this.updatePreviewDebounced();
-      this.updateOutlineDebounced();
+      Tabs.updateActiveContent(text);
+      this.updatePreview();
+      this.updateOutline();
     },
 
     updatePreview() { const isMd = $('#md-toggle').checked; Preview.update(this.editor.getValue(), isMd); },
-    updatePreviewDebounced: debounce(function () { App.updatePreview(); }, 300),
 
     updateOutline() { Outline.build($('#nav-filter').value, $('#md-toggle').checked, this.editor.getValue()); },
-    updateOutlineDebounced: debounce(function () { App.updateOutline(); }, 300),
 
     format() {
       if ($('#md-toggle').checked) return;
@@ -652,7 +745,17 @@
 
     showSaved(ok = true) {
       const el = $('#save-status');
-      if (!ok) { clearTimeout(this._savedTimer); el.textContent = '⚠️ 儲存失敗（容量已滿？）'; return; }
+      if (!ok) {
+        clearTimeout(this._savedTimer);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = '匯出備份';
+        btn.style.cssText = 'background:none;border:none;color:inherit;text-decoration:underline;cursor:pointer;font:inherit;padding:0;margin-left:6px;';
+        btn.addEventListener('click', () => Tabs.exportBackup());
+        el.replaceChildren('⚠️ 儲存失敗（容量已滿）', btn);
+        if (!Tabs._saveFailed) { Tabs._saveFailed = true; toast('本地儲存空間不足，請立即匯出備份避免資料遺失'); }
+        return;
+      }
       el.textContent = '已儲存';
       clearTimeout(this._savedTimer);
       this._savedTimer = setTimeout(() => { el.textContent = ''; }, 1200);
@@ -673,7 +776,7 @@
         close.innerHTML = '×';
         close.title = '關閉';
         close.addEventListener('click', (ev) => { ev.stopPropagation(); if (!t.content || confirm(`關閉並刪除「${t.name}」？`)) Tabs.remove(t.id); });
-        node.addEventListener('dblclick', () => { const newName = prompt('重新命名', t.name) || t.name; Tabs.rename(t.id, newName); });
+        node.addEventListener('dblclick', () => { const next = prompt('重新命名', t.name); if (next && next.trim() && next.trim() !== t.name) Tabs.rename(t.id, next.trim()); });
         node.addEventListener('click', () => Tabs.setActive(t.id));
         node.append(name, close);
         el.appendChild(node);
@@ -681,6 +784,11 @@
     },
 
     bindEvents() {
+      window.addEventListener('beforeunload', () => { Tabs.flush(); });
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') Tabs.flush(); });
+      $('#btn-repair').addEventListener('click', () => {
+        if (confirm('將刪除所有分頁內容與設定，確定？')) this.repair();
+      });
       // Engine/Theme
       $('#engine-select').addEventListener('change', (e) => this.switchEngine(e.target.value));
       $('#theme-select').addEventListener('change', (e) => this.applyTheme(e.target.value));
@@ -714,7 +822,7 @@
       // Tabs
       $('#btn-new-tab').addEventListener('click', () => {
         const name = prompt('檔名（例如 index.html、style.css、script.js）', 'untitled.html') || 'untitled.html';
-        const mode = name.endsWith('.md') ? 'md' : name.endsWith('.css') ? 'css' : name.endsWith('.js') ? 'js' : 'html';
+        const mode = modeFromName(name);
         Tabs.add(name, mode, '');
         $('#md-toggle').checked = (mode === 'md');
       });
