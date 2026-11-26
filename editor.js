@@ -245,6 +245,20 @@
     }
     async _ensureMonaco() {
       if (window.monaco) return;
+      if (typeof window.require !== 'function') {
+        if (!MonacoAdapter._loaderPromise) {
+          MonacoAdapter._loaderPromise = new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = window.__MONACO_BASE__ + 'vs/loader.min.js';
+            s.crossOrigin = 'anonymous';
+            if (window.__MONACO_LOADER_SRI__) s.integrity = window.__MONACO_LOADER_SRI__;
+            s.onload = () => resolve();
+            s.onerror = () => { MonacoAdapter._loaderPromise = null; s.remove(); reject(new Error('Monaco loader failed to load')); };
+            document.head.appendChild(s);
+          });
+        }
+        await MonacoAdapter._loaderPromise;
+      }
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('Monaco loader timeout')), 15000);
         try {
@@ -440,8 +454,19 @@
 
   // ---------- AI Replace (AST) ----------
   const AIReplace = {
-    open() { $('#ai-modal').style.display = 'flex'; $('#ai-input').value = ''; $('#ai-input').focus(); },
-    close() { $('#ai-modal').style.display = 'none'; },
+    _lastFocus: null,
+    open() {
+      this._lastFocus = document.activeElement;
+      const modal = $('#ai-modal');
+      modal.style.display = 'flex'; modal.setAttribute('aria-hidden', 'false');
+      $('#ai-input').value = ''; $('#ai-input').focus();
+    },
+    close() {
+      const modal = $('#ai-modal');
+      modal.style.display = 'none'; modal.setAttribute('aria-hidden', 'true');
+      if (this._lastFocus && this._lastFocus.isConnected && this._lastFocus.focus) this._lastFocus.focus();
+      this._lastFocus = null;
+    },
     replace() {
       const pasted = $('#ai-input').value.trim();
       if (!pasted) { toast('請先貼上程式碼'); return; }
@@ -761,26 +786,51 @@
       this._savedTimer = setTimeout(() => { el.textContent = ''; }, 1200);
     },
 
-    renderTabs() {
+    renderTabs(focusActive = false) {
       const el = $('#tabs');
       el.innerHTML = '';
       Tabs.list.forEach(t => {
         const node = document.createElement('div');
-        node.className = 'tab' + (t.id === Tabs.activeId ? ' active' : '');
+        const isActive = t.id === Tabs.activeId;
+        node.className = 'tab' + (isActive ? ' active' : '');
+        node.setAttribute('role', 'tab');
+        node.setAttribute('aria-selected', String(isActive));
+        node.tabIndex = isActive ? 0 : -1;
         const name = document.createElement('span');
         name.className = 'name';
         name.textContent = t.name;
         name.title = t.name;
         const close = document.createElement('button');
         close.className = 'close';
+        close.type = 'button';
+        close.setAttribute('aria-label', `關閉 ${t.name}`);
         close.innerHTML = '×';
         close.title = '關閉';
-        close.addEventListener('click', (ev) => { ev.stopPropagation(); if (!t.content || confirm(`關閉並刪除「${t.name}」？`)) Tabs.remove(t.id); });
-        node.addEventListener('dblclick', () => { const next = prompt('重新命名', t.name); if (next && next.trim() && next.trim() !== t.name) Tabs.rename(t.id, next.trim()); });
+        const doRename = () => { const next = prompt('重新命名', t.name); if (next && next.trim() && next.trim() !== t.name) Tabs.rename(t.id, next.trim()); };
+        const doClose = () => { if (!t.content || confirm(`關閉並刪除「${t.name}」？`)) Tabs.remove(t.id); };
+        close.addEventListener('click', (ev) => { ev.stopPropagation(); doClose(); });
+        node.addEventListener('dblclick', doRename);
+        node.addEventListener('keydown', (e) => {
+          if (e.target === close) return;
+          const idx = Tabs.list.findIndex(x => x.id === t.id);
+          let to = -1;
+          if (e.key === 'ArrowRight') to = (idx + 1) % Tabs.list.length;
+          else if (e.key === 'ArrowLeft') to = (idx - 1 + Tabs.list.length) % Tabs.list.length;
+          else if (e.key === 'Home') to = 0;
+          else if (e.key === 'End') to = Tabs.list.length - 1;
+          else if (e.key === 'Enter' || e.key === ' ') to = idx;
+          else if (e.key === 'F2') { e.preventDefault(); doRename(); return; }
+          else if (e.key === 'Delete') { e.preventDefault(); doClose(); return; }
+          if (to < 0) return;
+          e.preventDefault();
+          Tabs.setActive(Tabs.list[to].id);
+          const a = $('#tabs .tab.active'); if (a) a.focus();
+        });
         node.addEventListener('click', () => Tabs.setActive(t.id));
         node.append(name, close);
         el.appendChild(node);
       });
+      if (focusActive) { const a = el.querySelector('.tab.active'); if (a) a.focus(); }
     },
 
     bindEvents() {
@@ -813,6 +863,15 @@
       $('#btn-ai').addEventListener('click', () => AIReplace.open());
       $('#btn-ai-cancel').addEventListener('click', () => AIReplace.close());
       $('#btn-ai-replace').addEventListener('click', () => AIReplace.replace());
+      $('#ai-modal').addEventListener('click', (e) => { if (e.target === $('#ai-modal')) AIReplace.close(); });
+      $('#ai-modal').addEventListener('keydown', (e) => {
+        if (e.key !== 'Tab') return;
+        const f = $$('button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])', $('#ai-modal .modal-content'));
+        if (!f.length) return;
+        const first = f[0], last = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      });
       $('#ai-input').addEventListener('keydown', (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); AIReplace.replace(); }
       });

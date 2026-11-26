@@ -34,11 +34,11 @@
     </div>
     <div class="controls">
       <div class="status"><span id="save-status"></span></div>
-      <select id="engine-select" title="編輯器引擎">
+      <select id="engine-select" title="編輯器引擎" aria-label="編輯器引擎">
         <option value="codemirror">CodeMirror</option>
         <option value="monaco">Monaco</option>
       </select>
-      <select id="theme-select" title="主題">
+      <select id="theme-select" title="主題" aria-label="主題">
         <option value="default">Light</option>
         <option value="material">Material</option>
         <option value="dracula">Dracula</option>
@@ -52,7 +52,7 @@
   </header>
 
   <section class="tabs-bar">
-    <div id="tabs" class="tabs"></div>
+    <div id="tabs" class="tabs" role="tablist" aria-label="開啟的檔案"></div>
     <div class="tabs-actions">
       <button id="btn-new-tab" class="btn action">＋ 新增檔案</button>
     </div>
@@ -62,14 +62,14 @@
     <aside class="pane" id="pane-nav">
       <div class="pane-header">
         <span class="pane-title">結構</span>
-        <select id="nav-filter">
+        <select id="nav-filter" aria-label="結構篩選">
           <option value="all">全部</option>
           <option value="headings">標題</option>
           <option value="ids">ID</option>
           <option value="classes">Class</option>
           <option value="functions">函式</option>
         </select>
-        <button id="btn-refresh-outline" class="btn chip">⟳</button>
+        <button id="btn-refresh-outline" class="btn chip" title="重新整理結構" aria-label="重新整理結構">⟳</button>
       </div>
       <div id="outline-container"></div>
     </aside>
@@ -135,8 +135,7 @@
 
   <script src="https://cdn.jsdelivr.net/npm/acorn@8.14.0/dist/acorn.min.js" integrity="sha384-JXq82xcczqH57rx2NdEopnvuSnUdGGNdfTlg+eOQYl7u79jkSDJwkd/gwdiysBm0" crossorigin="anonymous"></script>
 
-  <script>window.__MONACO_BASE__ = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/';</script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js" integrity="sha384-UcP5/iVWyRzIhnVjcB2o9W1eoYKL5fAhHTRzvFZg8ctOsoAoDeBQyQuyIk+BJ/nh" crossorigin="anonymous"></script>
+  <script>window.__MONACO_BASE__ = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/'; window.__MONACO_LOADER_SRI__ = 'sha384-UcP5/iVWyRzIhnVjcB2o9W1eoYKL5fAhHTRzvFZg8ctOsoAoDeBQyQuyIk+BJ/nh';</script>
 
   <script src="editor.js"></script>
 </body>
